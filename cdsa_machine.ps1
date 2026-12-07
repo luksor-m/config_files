@@ -24,6 +24,13 @@
 .PARAMETER IncludeVol2
     Also downloads the legacy Volatility 2.6 standalone exe.
 
+.PARAMETER Only
+    Run only the steps whose name contains one of these words (PATH update always runs).
+
+.EXAMPLE
+    # Re-run only what failed:
+    .\Install-CDSATools.ps1 -Only Npcap,Volatility,Velociraptor,'Detect It Easy',DeepBlueCLI,RegRipper,APT-Hunter,Sigma
+
 .EXAMPLE
     # Run from an elevated PowerShell:
     Set-ExecutionPolicy Bypass -Scope Process -Force
@@ -35,10 +42,13 @@ param(
     [string]$ToolsDir = 'C:\Tools',
     [switch]$AddDefenderExclusion,
     [switch]$IncludeVolSymbols,
-    [switch]$IncludeVol2
+    [switch]$IncludeVol2,
+    [string[]]$Only    # e.g. -Only Npcap,Volatility,Velociraptor  (re-run just these steps)
 )
 
 #region ---------- Setup ----------
+# With 'powershell -File', "-Only a,b,c" arrives as one string - split it and strip quotes
+if ($Only) { $Only = $Only -split ',' | ForEach-Object { $_.Trim(" '`"") } | Where-Object { $_ } }
 $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'   # makes Invoke-WebRequest much faster
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -70,7 +80,8 @@ function Add-Result {
 
 function Invoke-Step {
     # Runs one install step; a failure is logged but never stops the whole script.
-    param([string]$Name, [scriptblock]$Action)
+    param([string]$Name, [scriptblock]$Action, [switch]$Always)
+    if ($Only -and -not $Always -and -not ($Only | Where-Object { $Name -like "*$_*" })) { return }
     Write-Log "==> $Name" 'Cyan'
     try {
         $where = & $Action
@@ -97,7 +108,13 @@ function Expand-Zip {
     param([string]$Zip, [string]$Dest, [switch]$Clean)
     if ($Clean -and (Test-Path $Dest)) { Remove-Item $Dest -Recurse -Force }
     New-Item -ItemType Directory -Path $Dest -Force | Out-Null
-    Expand-Archive -Path $Zip -DestinationPath $Dest -Force
+    $7z = 'C:\Program Files\7-Zip\7z.exe'
+    if (Test-Path $7z) {
+        & $7z x $Zip "-o$Dest" -y | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "7-Zip failed to extract $Zip" }
+    } else {
+        Expand-Archive -Path $Zip -DestinationPath $Dest -Force
+    }
     # If the zip had a single top-level folder, flatten it
     $items = Get-ChildItem $Dest
     if ($items.Count -eq 1 -and $items[0].PSIsContainer) {
@@ -109,11 +126,18 @@ function Expand-Zip {
 function Get-GitHubAsset {
     # Returns the download URL of the latest release asset matching a regex
     param([string]$Repo, [string]$Pattern)
-    $api = "https://api.github.com/repos/$Repo/releases/latest"
-    $rel = Invoke-RestMethod -Uri $api -UseBasicParsing -Headers @{ 'User-Agent' = 'CDSA-setup' }
-    $asset = $rel.assets | Where-Object { $_.name -match $Pattern } | Select-Object -First 1
-    if (-not $asset) { throw "No asset matching '$Pattern' in latest release of $Repo" }
-    return $asset.browser_download_url
+    # Looks through the 15 newest releases (some projects publish only pre-releases,
+    # or publish a release before its binaries are uploaded)
+    $api  = "https://api.github.com/repos/$Repo/releases?per_page=15"
+    $rels = Invoke-RestMethod -Uri $api -UseBasicParsing -Headers @{ 'User-Agent' = 'CDSA-setup' }
+    foreach ($rel in $rels) {
+        $asset = $rel.assets | Where-Object { $_.name -match $Pattern } | Select-Object -First 1
+        if ($asset) {
+            Write-Log "    using $($rel.tag_name): $($asset.name)"
+            return $asset.browser_download_url
+        }
+    }
+    throw "No asset matching '$Pattern' in recent releases of $Repo"
 }
 
 function Install-GitHubZip {
@@ -126,15 +150,18 @@ function Install-GitHubZip {
 }
 
 function Install-GitRepo {
+    # Downloads the repo's default branch as a zip (no git needed)
     param([string]$Url, [string]$Folder)
-    $dest = Join-Path $ToolsDir $Folder
-    if (Test-Path (Join-Path $dest '.git')) {
-        git -C $dest pull --quiet
-    } else {
-        if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
-        git clone --depth 1 --quiet $Url $dest
+    $base = $Url -replace '\.git$', ''
+    $name = ($base -split '/')[-1]
+    $zip  = Join-Path $TempDir "$name.zip"
+    $ok = $false
+    foreach ($ref in 'HEAD', 'main', 'master') {
+        try { Save-File "$base/archive/$ref.zip" $zip | Out-Null; $ok = $true; break } catch { }
     }
-    if ($LASTEXITCODE -ne 0) { throw "git failed for $Url" }
+    if (-not $ok) { throw "Could not download $base" }
+    $dest = Join-Path $ToolsDir $Folder
+    Expand-Zip -Zip $zip -Dest $dest -Clean
     return $dest
 }
 
@@ -187,7 +214,17 @@ foreach ($name in $wingetPackages.Keys) {
 }
 
 # Npcap's free edition has no silent install - its installer window will open, click through it.
-Invoke-Step 'Npcap (interactive installer)' { Install-Winget -Id 'Insecure.Npcap' -Interactive }
+Invoke-Step 'Npcap (interactive installer)' {
+    if (Test-Path "$env:WINDIR\System32\Npcap\wpcap.dll") { return 'already installed' }
+    $page = Invoke-WebRequest 'https://npcap.com/' -UseBasicParsing
+    $rel  = ([regex]'dist/npcap-[\d\.]+\.exe').Matches($page.Content) | Select-Object -First 1
+    if (-not $rel) { throw 'Could not find the Npcap installer link on npcap.com' }
+    $exe  = Save-File "https://npcap.com/$($rel.Value)" (Join-Path $TempDir 'npcap-setup.exe')
+    Write-Log '    Npcap installer opened - finish it (check the taskbar if you do not see the window). Waiting...' 'Yellow'
+    Start-Process -FilePath $exe -Wait
+    if (-not (Test-Path "$env:WINDIR\System32\Npcap\wpcap.dll")) { throw 'Npcap installer was closed without installing' }
+    'system install'
+}
 
 Update-SessionPath
 #endregion
@@ -286,7 +323,7 @@ Invoke-Step 'YARA' {
 }
 
 Invoke-Step 'Velociraptor' {
-    $url  = Get-GitHubAsset 'Velocidex/velociraptor' 'windows-amd64\.exe$'
+    $url  = Get-GitHubAsset 'Velocidex/velociraptor' '^velociraptor-v[\d\.]+.*windows-amd64\.exe$'
     $dest = Join-Path $ToolsDir 'Velociraptor'
     New-Item -ItemType Directory -Path $dest -Force | Out-Null
     Save-File $url (Join-Path $dest 'velociraptor.exe') | Out-Null
@@ -298,7 +335,7 @@ Invoke-Step 'CyberChef (offline)' {
 }
 
 Invoke-Step 'Detect It Easy' {
-    Install-GitHubZip 'horsicq/Detect-It-Easy' 'win64_portable.*\.zip$' 'DetectItEasy'
+    Install-GitHubZip 'horsicq/Detect-It-Easy' '^die_win.*portable.*\.zip$' 'DetectItEasy'
 }
 
 Invoke-Step 'PEStudio' {
@@ -329,7 +366,7 @@ Invoke-Step 'oletools / python analysis libs' {
 #endregion
 
 #region ---------- PATH ----------
-Invoke-Step 'Add tools to system PATH' {
+Invoke-Step 'Add tools to system PATH' -Always {
     $candidates = @(
         $ToolsDir,
         (Join-Path $ToolsDir 'Sysinternals'),
